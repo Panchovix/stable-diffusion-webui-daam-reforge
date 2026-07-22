@@ -23,11 +23,18 @@ from torch import einsum
 from einops import rearrange, repeat
 
 from .labels import COCO80_LABELS
-from .hook import ObjectHooker, AggregateHooker, UNetCrossAttentionLocator
+from .hook import (
+    ObjectHooker,
+    AggregateHooker,
+    UNetCrossAttentionLocator,
+    AnimaCrossAttentionLocator,
+    get_trace_layer_labels,
+    is_anima_diffusion_model,
+)
 from .utils import PromptAnalyzer
 
 
-__all__ = ['trace', 'DiffusionHeatMapHooker', 'HeatMap', 'MmDetectHeatMap']
+__all__ = ['trace', 'DiffusionHeatMapHooker', 'HeatMap', 'MmDetectHeatMap', 'get_trace_layer_labels']
 
 HeatMapByFactor = dict[int, list[torch.Tensor]]
 HeatMapByBatch = dict[int, HeatMapByFactor]
@@ -88,17 +95,38 @@ class UNetForwardHooker(ObjectHooker[UNetModel]):
 
 
 class HeatMap:
-    def __init__(self, prompt_analyzer: PromptAnalyzer, prompt: str, heat_maps: torch.Tensor):
+    def __init__(
+        self,
+        prompt_analyzer: PromptAnalyzer,
+        prompt: str,
+        heat_maps: torch.Tensor,
+        token_indices: Optional[list[int]] = None,
+    ):
         self.prompt_analyzer = prompt_analyzer.create(prompt)
         self.heat_maps = heat_maps
         self.prompt = prompt
+        self.token_indices = token_indices
+        self.token_index_lookup = (
+            {token_index: map_index for map_index, token_index in enumerate(token_indices)}
+            if token_indices is not None
+            else None
+        )
 
     def compute_word_heat_map(self, word: str, word_idx: Optional[int] = None) -> Optional[torch.Tensor]:
         merge_idxs, _ = self.prompt_analyzer.calc_word_indecies(word)
         # print("merge_idxs", merge_idxs)
         if len(merge_idxs) == 0:
             return None
-        
+
+        if self.token_index_lookup is not None:
+            merge_idxs = [
+                self.token_index_lookup[index]
+                for index in merge_idxs
+                if index in self.token_index_lookup
+            ]
+            if len(merge_idxs) == 0:
+                return None
+
         return self.heat_maps[merge_idxs].mean(0)
 
 
@@ -153,25 +181,51 @@ class DiffusionHeatMapHooker(AggregateHooker):
         weighted: bool = False,
         layer_idx: Optional[int] = None,
         head_idx: Optional[int] = None,
+        token_indices: Optional[list[int]] = None,
     ):
         diffusion_model = _resolve_diffusion_model(model)
         heat_maps_cond: HeatMapByBatch = defaultdict(lambda: defaultdict(list))  # batch index, factor, attention
         heat_maps_uncond: HeatMapByBatch = defaultdict(lambda: defaultdict(list))  # batch index, factor, attention
         runtime_state = {"cond_or_uncond": None}
-        modules: list[Any] = [
-            UNetCrossAttentionHooker(
-                x,
-                heigth,
-                width,
-                heat_maps_cond,
-                heat_maps_uncond,
-                context_size=context_size,
-                weighted=weighted,
-                head_idx=head_idx,
-                runtime_state=runtime_state,
+        self.token_indices = sorted(set(token_indices)) if token_indices is not None else None
+
+        if is_anima_diffusion_model(diffusion_model):
+            modules: list[Any] = [
+                AnimaCrossAttentionHooker(
+                    x,
+                    heigth,
+                    width,
+                    heat_maps_cond,
+                    heat_maps_uncond,
+                    context_size=context_size,
+                    weighted=weighted,
+                    head_idx=head_idx,
+                    runtime_state=runtime_state,
+                    token_indices=self.token_indices,
+                )
+                for x in AnimaCrossAttentionLocator().locate(diffusion_model, layer_idx)
+            ]
+        else:
+            modules = [
+                UNetCrossAttentionHooker(
+                    x,
+                    heigth,
+                    width,
+                    heat_maps_cond,
+                    heat_maps_uncond,
+                    context_size=context_size,
+                    weighted=weighted,
+                    head_idx=head_idx,
+                    runtime_state=runtime_state,
+                    token_indices=self.token_indices,
+                )
+                for x in UNetCrossAttentionLocator().locate(diffusion_model, layer_idx)
+            ]
+
+        if len(modules) == 0:
+            raise RuntimeError(
+                f"DAAM found no supported cross-attention layers in {type(diffusion_model).__name__}"
             )
-            for x in UNetCrossAttentionLocator().locate(diffusion_model, layer_idx)
-        ]
         self.forward_hook = UNetForwardHooker(diffusion_model, heat_maps_cond, heat_maps_uncond, runtime_state=runtime_state)
         modules.append(self.forward_hook)
         
@@ -271,7 +325,7 @@ class DiffusionHeatMapHooker(AggregateHooker):
         maps = torch.stack([torch.stack(x, 0) for x in all_merges], dim=0)
         maps = maps.sum(0).to(device).sum(2).sum(0)
 
-        return HeatMap(prompt_analyzer, prompt, maps)
+        return HeatMap(prompt_analyzer, prompt, maps, token_indices=self.token_indices)
 
 
 class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
@@ -286,6 +340,7 @@ class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
         weighted: bool = False,
         head_idx: Optional[int] = None,
         runtime_state: Optional[Dict[str, Any]] = None,
+        token_indices: Optional[list[int]] = None,
     ):
         super().__init__(module)
         self.heat_maps = heat_maps_cond
@@ -299,6 +354,7 @@ class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
         self.cond_or_uncond = None
         self.current_batch_size = None
         self.runtime_state = runtime_state if runtime_state is not None else {}
+        self.token_indices = token_indices
         
     def reset(self):
         self.heat_maps.clear()
@@ -361,15 +417,14 @@ class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
         value = value.permute(1, 0, 2)
         weights = 1
 
-        with torch.cuda.amp.autocast(dtype=torch.float32):
-            for map_ in x:
-                map_ = map_.unsqueeze(1).view(map_.size(0), 1, h, w)
+        for map_ in x:
+            map_ = map_.float().unsqueeze(1).view(map_.size(0), 1, h, w)
 
-                if method == 'bicubic':
-                    map_ = F.interpolate(map_, size=(h_fix, w_fix), mode='bicubic')
-                    maps.append(map_.squeeze(1))
-                else:
-                    maps.append(F.conv_transpose2d(map_, weight, stride=factor).squeeze(1))
+            if method == 'bicubic':
+                map_ = F.interpolate(map_, size=(h_fix, w_fix), mode='bicubic')
+                maps.append(map_.squeeze(1))
+            else:
+                maps.append(F.conv_transpose2d(map_, weight.float(), stride=factor).squeeze(1))
 
         if self.weighted:
             weights = value.norm(p=1, dim=-1, keepdim=True).unsqueeze(-1)
@@ -554,8 +609,15 @@ class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
             )
 
             if use_context and target_batch_index is not None and aligned_map_attn_slice is not None and aligned_map_attn_slice.shape[1] > 0:
+                aligned_map_attn_slice, selected_value = hk_self._select_context_tokens(
+                    aligned_map_attn_slice,
+                    value[start_idx:end_idx],
+                )
+                if aligned_map_attn_slice is None:
+                    hidden_states[start_idx:end_idx] = hid_states
+                    continue
                 if factor >= 1:
-                    maps = hk_self._up_sample_attn(aligned_map_attn_slice, value[start_idx:end_idx], factor)
+                    maps = hk_self._up_sample_attn(aligned_map_attn_slice, selected_value, factor)
                     if guidance_mode == "uncond":
                         hk_self.heat_maps_uncond[target_batch_index][factor].append(maps)
                     else:
@@ -587,6 +649,26 @@ class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
                 return map_attn_slice.reshape(new_shape).sum(-2)
 
         return map_attn_slice[..., :target]
+
+    def _select_context_tokens(
+        self,
+        map_attn_slice: torch.Tensor,
+        value: torch.Tensor,
+    ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
+        if self.token_indices is None:
+            return map_attn_slice, value
+        if len(self.token_indices) == 0:
+            return None, value
+
+        valid_indices = [index for index in self.token_indices if 0 <= index < map_attn_slice.shape[-1]]
+        if len(valid_indices) == 0:
+            return None, value
+
+        selected_map = map_attn_slice[..., valid_indices]
+        selected_value = value
+        if value.shape[1] == map_attn_slice.shape[-1]:
+            selected_value = value[:, valid_indices, :]
+        return selected_map, selected_value
     
     def reshape_batch_dim_to_heads(hk_self, self, tensor):
         batch_size, seq_len, dim = tensor.shape
@@ -597,6 +679,109 @@ class UNetCrossAttentionHooker(ObjectHooker[CrossAttention]):
 
     def _hook_impl(self):
         self.monkey_patch('forward', self._forward)
+
+
+class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
+    """Capture Forge Anima/Cosmos cross-attention without replacing its output."""
+
+    QUERY_CHUNK_SIZE = 256
+
+    @torch.no_grad()
+    def _capture_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        transformer_options: Optional[Dict[str, Any]],
+    ) -> None:
+        # Anima uses one or more sequence axes (video conditioning keeps a
+        # separate time axis). Forge's attention op flattens every axis between
+        # batch and heads, so mirror that layout before calculating maps.
+        if q.ndim < 4 or k.ndim < 4 or v.ndim < 4:
+            return
+
+        q = q.reshape(q.shape[0], -1, q.shape[-2], q.shape[-1])
+        k = k.reshape(k.shape[0], -1, k.shape[-2], k.shape[-1])
+        v = v.reshape(v.shape[0], -1, v.shape[-2], v.shape[-1])
+
+        self.calledCount += 1
+        if isinstance(transformer_options, dict):
+            self.cond_or_uncond = transformer_options.get("cond_or_uncond", None)
+        else:
+            self.cond_or_uncond = self.runtime_state.get("cond_or_uncond", None)
+
+        batch_size, query_count, head_count, head_dim = q.shape
+        self.current_batch_size = batch_size
+        if head_count <= 0 or query_count <= 0 or k.shape[1] <= 0:
+            return
+
+        if self.token_indices is None:
+            selected_indices = list(range(k.shape[1]))
+        else:
+            selected_indices = [index for index in self.token_indices if 0 <= index < k.shape[1]]
+        if len(selected_indices) == 0:
+            return
+
+        factor_base = min(self.img_width, self.img_height) * max(
+            self.img_width / 64,
+            self.img_height / 64,
+        )
+        factor = max(1, int(math.sqrt(max(1, factor_base // max(query_count, 1)))))
+        scale = head_dim**-0.5
+
+        for batch_index in range(batch_size):
+            guidance_mode, target_batch_index = self._resolve_guidance_batch_index(batch_index)
+            if guidance_mode not in ("cond", "uncond") or target_batch_index is None:
+                continue
+
+            q_heads = q[batch_index].permute(1, 0, 2)
+            k_heads = k[batch_index].permute(1, 0, 2)
+            v_heads = v[batch_index].permute(1, 0, 2)
+            k_heads_float = k_heads.float()
+            selected_chunks: list[torch.Tensor] = []
+
+            # The softmax denominator still uses the complete context. Only the
+            # requested token columns survive beyond each query chunk.
+            for start in range(0, query_count, self.QUERY_CHUNK_SIZE):
+                end = min(query_count, start + self.QUERY_CHUNK_SIZE)
+                logits = torch.einsum(
+                    "hqd,hkd->hqk",
+                    q_heads[:, start:end].float(),
+                    k_heads_float,
+                ) * scale
+                probabilities = logits.softmax(dim=-1)[..., selected_indices]
+                selected_chunks.append(probabilities.to(q.dtype))
+
+            selected_attention = torch.cat(selected_chunks, dim=1)
+            selected_values = v_heads[:, selected_indices, :]
+            maps = self._up_sample_attn(selected_attention, selected_values, factor)
+            if guidance_mode == "uncond":
+                self.heat_maps_uncond[target_batch_index][factor].append(maps)
+            else:
+                self.heat_maps[target_batch_index][factor].append(maps)
+
+    def _compute_attention(
+        hk_self,
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        transformer_options: Optional[Dict[str, Any]] = None,
+    ):
+        # Capture before Forge starts its async attention/output-projection
+        # path. Reading Q/K/V afterwards can overlap weight-offload streams and
+        # perturb the returned tensor even though the Python code is read-only.
+        hk_self._capture_attention(q, k, v, transformer_options)
+        return hk_self.monkey_super(
+            'compute_attention',
+            q,
+            k,
+            v,
+            transformer_options=transformer_options,
+        )
+
+    def _hook_impl(self):
+        self.monkey_patch('compute_attention', self._compute_attention)
 
 
 trace: Type[DiffusionHeatMapHooker] = DiffusionHeatMapHooker

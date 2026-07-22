@@ -26,6 +26,7 @@ This extension is a WebUI script port of [DAAM](https://github.com/castorini/daa
   - `Abs Delta (|Pos-Neg|)`: absolute difference between positive and negative attention.
 - SDXL-compatible prompt token handling.
 - Forge-compatible UNet and text-encoder resolution.
+- Forge Anima support, including its JointTextEncoder/Qwen + T5 context and per-block heatmaps.
 - Grid output mode for multiple attention terms.
 
 ## Install

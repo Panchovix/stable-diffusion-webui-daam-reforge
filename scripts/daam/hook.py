@@ -14,7 +14,15 @@ except ModuleNotFoundError:
     UNetModel = Any
 
 
-__all__ = ['ObjectHooker', 'ModuleLocator', 'AggregateHooker', 'UNetCrossAttentionLocator']
+__all__ = [
+    'ObjectHooker',
+    'ModuleLocator',
+    'AggregateHooker',
+    'UNetCrossAttentionLocator',
+    'AnimaCrossAttentionLocator',
+    'get_trace_layer_labels',
+    'is_anima_diffusion_model',
+]
 
 
 ModuleType = TypeVar('ModuleType')
@@ -98,6 +106,9 @@ class UNetCrossAttentionLocator(ModuleLocator[CrossAttention]):
             `List[CrossAttention]`: The list of cross-attention modules.
         """
         blocks = []
+
+        if not all(hasattr(model, attr) for attr in ("input_blocks", "middle_block", "output_blocks")):
+            return blocks
         
         for i, unet_block in enumerate(itertools.chain(model.input_blocks, [model.middle_block], model.output_blocks)):
             if layer_idx is None or i == layer_idx:
@@ -109,3 +120,48 @@ class UNetCrossAttentionLocator(ModuleLocator[CrossAttention]):
                             
 
         return blocks
+
+
+def is_anima_diffusion_model(model: nn.Module) -> bool:
+    """Detect Forge's Anima/Cosmos DiT without importing Forge internals."""
+
+    blocks = getattr(model, "blocks", None)
+    if not isinstance(blocks, (nn.ModuleList, list, tuple)) or len(blocks) == 0:
+        return False
+
+    cross_attn = getattr(blocks[0], "cross_attn", None)
+    return cross_attn is not None and all(
+        hasattr(cross_attn, attr)
+        for attr in ("q_proj", "k_proj", "v_proj", "compute_attention", "n_heads", "head_dim")
+    )
+
+
+class AnimaCrossAttentionLocator(ModuleLocator[nn.Module]):
+    def locate(self, model: nn.Module, layer_idx: Optional[int] = None) -> List[nn.Module]:
+        if not is_anima_diffusion_model(model):
+            return []
+
+        blocks = list(model.blocks)
+        if layer_idx is not None:
+            if layer_idx < 0 or layer_idx >= len(blocks):
+                return []
+            blocks = [blocks[layer_idx]]
+
+        return [block.cross_attn for block in blocks]
+
+
+def get_trace_layer_labels(model: nn.Module) -> list[str]:
+    if is_anima_diffusion_model(model):
+        return [f"BLK{i:02d}" for i in range(len(model.blocks))]
+
+    if not all(hasattr(model, attr) for attr in ("input_blocks", "middle_block", "output_blocks")):
+        return []
+
+    num_input = len(model.input_blocks)
+    num_output = len(model.output_blocks)
+    has_middle = 1 if model.middle_block is not None else 0
+    return (
+        [f"IN{i:02d}" for i in range(num_input)]
+        + (["MID"] if has_middle else [])
+        + [f"OUT{i:02d}" for i in range(num_output)]
+    )

@@ -11,33 +11,14 @@ from modules.processing import StableDiffusionProcessing, fix_seed
 from modules.shared import opts
 
 from scripts.daam import utils
-from scripts.daam.trace import trace
+from scripts.daam.text_adapter import resolve_text_engine
+from scripts.daam.trace import get_trace_layer_labels, trace
 from scripts.daam.attention_resolver import AttentionResolverMixin
 from scripts.daam.diagnostics import DiagnosticsMixin
 from scripts.daam.prompt_context import PromptContextMixin
 from scripts.daam.render_pipeline import RenderPipelineMixin
 
 before_image_saved_handler = None
-
-
-def _resolve_text_engine(sd_model):
-    for attr in ("text_processing_engine", "text_processing_engine_l", "text_processing_engine_g"):
-        engine = getattr(sd_model, attr, None)
-        if engine is not None:
-            return engine
-
-    cond_stage_model = getattr(sd_model, "cond_stage_model", None)
-    if cond_stage_model is None:
-        return None
-
-    if hasattr(cond_stage_model, "tokenize_line") or hasattr(cond_stage_model, "tokenize"):
-        return cond_stage_model
-
-    embedders = getattr(cond_stage_model, "embedders", None)
-    if isinstance(embedders, (list, tuple)) and len(embedders) > 0:
-        return embedders[0]
-
-    return None
 
 
 def _resolve_diffusion_model(sd_model):
@@ -102,9 +83,47 @@ class Script(
     def _safe_unhook_tracers(self):
         if self.tracers is None:
             return
-        for tracer in self.tracers:
+        # Per-layer tracing nests multiple forward wrappers on the same model.
+        # Restore them in LIFO order or the first wrapper can remain installed.
+        for tracer in reversed(self.tracers):
             if getattr(tracer, "hooked", False):
                 tracer.unhook()
+
+    def _collect_capture_token_indices(
+        self,
+        prompts: list[str],
+        prompt_analyzers: list[utils.PromptAnalyzer],
+        negative_prompts: list[str],
+        negative_prompt_analyzers: list[utils.PromptAnalyzer],
+    ) -> list[int]:
+        indices: set[int] = set()
+
+        def collect(prompt_text: str, analyzer: utils.PromptAnalyzer):
+            for raw_attention in self.attentions:
+                _, candidates = self._resolve_attention_and_candidates(raw_attention, prompt_text)
+                for candidate in candidates:
+                    merge_indices, _ = analyzer.calc_word_indecies(candidate)
+                    indices.update(int(index) for index in merge_indices if int(index) >= 0)
+
+        for position, analyzer in enumerate(prompt_analyzers):
+            prompt_text = prompts[position] if position < len(prompts) else prompts[0]
+            collect(prompt_text, analyzer)
+
+        populated_negative_prompts = [prompt for prompt in negative_prompts if isinstance(prompt, str) and prompt.strip()]
+        for position, analyzer in enumerate(negative_prompt_analyzers):
+            if len(populated_negative_prompts) == 0:
+                break
+            prompt_text = (
+                populated_negative_prompts[position]
+                if position < len(populated_negative_prompts)
+                else populated_negative_prompts[0]
+            )
+            collect(prompt_text, analyzer)
+
+        # Keep one inexpensive sentinel map when every requested term misses.
+        # The render pipeline then still has a global map and can emit the
+        # documented per-term diagnostic reason instead of skipping diagnostics.
+        return sorted(indices) if indices else [0]
 
     def ui(self, is_img2img):
         with gr.Group():
@@ -290,19 +309,21 @@ class Script(
         if not prompts:
             return
 
-        # Normalize batch prompts in-place so LoRA/extra-network tags are treated
-        # consistently regardless of their original position in the user prompt.
-        if isinstance(prompts, list):
-            for idx, prompt in enumerate(prompts):
-                prompts[idx] = self._canonicalize_prompt_for_daam(prompt)
-        elif isinstance(prompts, tuple):
-            prompts = tuple(self._canonicalize_prompt_for_daam(prompt) for prompt in prompts)
+        # Forge calls process_batch once per n_iter iteration. The previous
+        # batch has already been saved at this point, so release its wrappers
+        # before replacing self.tracers or an older hook would remain installed.
+        self._safe_unhook_tracers()
+        self.tracers = None
 
+        # Analyze the exact strings Forge will condition on. In particular, do
+        # not normalize this list in-place: parse_extra_network_prompts() may
+        # leave punctuation where a LoRA tag was removed, and changing it here
+        # would change the generated image whenever DAAM is enabled.
         prompts_list = list(prompts) if isinstance(prompts, (list, tuple)) else [prompts]
         if len(prompts_list) == 0:
             return
 
-        text_engine = _resolve_text_engine(p.sd_model)
+        text_engine = resolve_text_engine(p.sd_model)
         assert text_engine is not None, f"DAAM does not support this text encoder: {type(getattr(p.sd_model, 'cond_stage_model', None))}"
         self.text_engine = text_engine
 
@@ -325,19 +346,26 @@ class Script(
 
         negative_prompts = getattr(p, "negative_prompts", None)
         if isinstance(negative_prompts, (list, tuple)):
-            negative_prompt_list = [self._canonicalize_prompt_for_daam(x) for x in list(negative_prompts)]
+            negative_prompt_list = list(negative_prompts)
         elif isinstance(negative_prompts, str):
-            negative_prompt_list = [self._canonicalize_prompt_for_daam(negative_prompts)]
+            negative_prompt_list = [negative_prompts]
         else:
             negative_prompt_text = getattr(p, "negative_prompt", None)
             if isinstance(negative_prompt_text, str):
-                negative_prompt_list = [self._canonicalize_prompt_for_daam(negative_prompt_text)]
+                negative_prompt_list = [negative_prompt_text]
             else:
                 negative_prompt_list = []
 
         for negative_prompt in negative_prompt_list:
             if isinstance(negative_prompt, str) and negative_prompt.strip():
                 self.negative_prompt_analyzers.append(utils.PromptAnalyzer(text_engine, negative_prompt))
+
+        self.capture_token_indices = self._collect_capture_token_indices(
+            prompts_list,
+            self.prompt_analyzers,
+            negative_prompt_list,
+            self.negative_prompt_analyzers,
+        )
 
         diffusion_model = _resolve_diffusion_model(p.sd_model)
                 
@@ -346,7 +374,7 @@ class Script(
             f"daam run with context_size={context_size}, token_count={first_analyzer.token_count}, "
             f"time_focus_enabled={self.enable_time_focus}, time_focus={self.time_focus}, "
             f"influence_mode={self.influence_mode}, diagnostics={self.enable_diagnostics}, "
-            f"batch_prompts={len(prompts_list)}"
+            f"batch_prompts={len(prompts_list)}, capture_tokens={self.capture_token_indices}"
         )
         print(f"remade_tokens={first_analyzer.tokens}, multipliers={first_analyzer.multipliers}")
         print(f"hijack_comments={first_analyzer.hijack_comments}, used_custom_terms={first_analyzer.used_custom_terms}")
@@ -360,16 +388,31 @@ class Script(
                 
         with torch.no_grad():
             # cannot trace the same block from two tracers
-            num_input = len(getattr(diffusion_model, "input_blocks", []))
-            num_output = len(getattr(diffusion_model, "output_blocks", []))
-            has_middle = 1 if hasattr(diffusion_model, "middle_block") else 0
+            layer_labels = get_trace_layer_labels(diffusion_model)
 
-            if trace_each_layers and (num_input + num_output + has_middle) > 0:
-                layer_count = num_input + num_output + has_middle
-                self.tracers = [trace(p.sd_model, p.height, p.width, context_size, layer_idx=i) for i in range(layer_count)]
-                self.attn_captions = [f"IN{i:02d}" for i in range(num_input)] + (["MID"] if has_middle else []) + [f"OUT{i:02d}" for i in range(num_output)]
+            if trace_each_layers and len(layer_labels) > 0:
+                self.tracers = [
+                    trace(
+                        p.sd_model,
+                        p.height,
+                        p.width,
+                        context_size,
+                        layer_idx=i,
+                        token_indices=self.capture_token_indices,
+                    )
+                    for i in range(len(layer_labels))
+                ]
+                self.attn_captions = layer_labels
             else:
-                self.tracers = [trace(p.sd_model, p.height, p.width, context_size)]
+                self.tracers = [
+                    trace(
+                        p.sd_model,
+                        p.height,
+                        p.width,
+                        context_size,
+                        token_indices=self.capture_token_indices,
+                    )
+                ]
                 self.attn_captions = [""]
         
             for tracer in self.tracers:

@@ -15,6 +15,8 @@ import torch
 import torch.nn.functional as F
 from modules.devices import dtype
 
+from .text_adapter import TextEngineAdapter
+
 import open_clip.tokenizer
 
 try:
@@ -306,6 +308,7 @@ class PromptAnalyzer:
     def __init__(self, clip: Any, text: str):
 
         self.clip = clip
+        self.text_adapter = TextEngineAdapter(clip)
         self.is_open_clip = isinstance(clip, FrozenOpenCLIPEmbedderWithCustomWords)
         self.is_sdxl = isinstance(clip, GeneralConditioner)
         self.used_custom_terms: list[Any] = []
@@ -318,12 +321,15 @@ class PromptAnalyzer:
         self.token_count = token_count if token_count is not None else 0
         self.fixes = list(chain.from_iterable(getattr(chunk, "fixes", []) for chunk in chunks))
 
-        tokens = list(chain.from_iterable(getattr(chunk, "tokens", []) for chunk in chunks))
-        multipliers = list(chain.from_iterable(getattr(chunk, "multipliers", []) for chunk in chunks))
+        tokens = list(chain.from_iterable(self.text_adapter.chunk_tokens(chunk) for chunk in chunks))
+        multipliers = list(chain.from_iterable(self.text_adapter.chunk_multipliers(chunk) for chunk in chunks))
 
         if self.token_count <= 0:
             self.token_count = len(tokens)
-        self.context_size = calc_context_size(self.token_count)
+        self.context_size = self.text_adapter.context_size(
+            self.token_count,
+            calc_context_size(self.token_count),
+        )
 
         if len(multipliers) == 0 and len(tokens) > 0:
             multipliers = [1.0] * len(tokens)
@@ -336,8 +342,7 @@ class PromptAnalyzer:
 
     def tokenize_line(self, line):
         if hasattr(self.clip, "tokenize_line"):
-            chunks, token_count = self.clip.tokenize_line(line)
-            return chunks, token_count
+            return self.text_adapter.tokenize_line(line)
 
         # ReForge/SDXL GeneralConditioner can expose prompt chunks via process_texts()
         # even when tokenize_line() is not directly available on the wrapper.
@@ -378,23 +383,7 @@ class PromptAnalyzer:
         return None
 
     def encode(self, text : str):
-        if hasattr(self.clip, "tokenize"):
-            tokenized = self.clip.tokenize([text])
-            return tokenized[0] if len(tokenized) > 0 else []
-
-        tokenizer = getattr(self.clip, "tokenizer", None)
-        if tokenizer is None:
-            return []
-
-        if hasattr(tokenizer, "tokenize"):
-            return tokenizer.tokenize(text)
-
-        if callable(tokenizer):
-            output = tokenizer([text], truncation=False, add_special_tokens=False)
-            if isinstance(output, dict) and "input_ids" in output and len(output["input_ids"]) > 0:
-                return output["input_ids"][0]
-
-        return []
+        return self.text_adapter.encode(text)
 
     def calc_word_indecies(self, word : str, limit : int = -1, start_pos = 0):
         word = word.lower()

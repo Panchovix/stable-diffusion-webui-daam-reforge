@@ -152,6 +152,43 @@ class RenderPipelineMixin:
         return [(focus_mode, self._resolve_focus_kwargs(tracer, focus_mode))]
 
     def before_image_saved(self, params):
+        if getattr(self, "enable_diagnostics", False):
+            tracer_steps = [
+                len(getattr(tracer, "all_heat_maps", None) or [])
+                for tracer in (self.tracers or [])
+            ]
+            tracer_summaries = []
+            for tracer in (self.tracers or []):
+                cond_steps = getattr(tracer.forward_hook, "all_heat_maps_cond", [])
+                uncond_steps = getattr(tracer.forward_hook, "all_heat_maps_uncond", [])
+                call_counts = [
+                    int(getattr(module, "calledCount", 0) or 0)
+                    for module in getattr(tracer, "module", [])
+                    if hasattr(module, "calledCount")
+                ]
+                hooked_module_ids = {
+                    id(getattr(module, "module", None))
+                    for module in getattr(tracer, "module", [])
+                    if hasattr(module, "calledCount")
+                }
+                current_module_ids = {
+                    id(getattr(block, "cross_attn", None))
+                    for block in getattr(tracer.forward_hook.module, "blocks", [])
+                }
+                tracer_summaries.append({
+                    "cond_steps": len(cond_steps),
+                    "cond_steps_with_data": sum(bool(step) for step in cond_steps),
+                    "uncond_steps": len(uncond_steps),
+                    "uncond_steps_with_data": sum(bool(step) for step in uncond_steps),
+                    "hook_calls": sum(call_counts),
+                    "live_hooks": len(hooked_module_ids & current_module_ids),
+                })
+            print(
+                f"[DAAM] before_image_saved filename='{getattr(params, 'filename', '')}', "
+                f"tracer_steps={tracer_steps}, attentions={self.attentions}, "
+                f"capture={tracer_summaries}"
+            )
+
         if self._is_grid_save(params):
             return
 
@@ -168,9 +205,15 @@ class RenderPipelineMixin:
                     prompt_analyzer = self._get_prompt_analyzer_for_batch(batch_pos, styled_prompt)
                     if prompt_analyzer is None:
                         continue
+                    analysis_prompt = getattr(prompt_analyzer, "analysis_text", styled_prompt)
                     effective_negative_prompt = self._resolve_effective_negative_prompt(params, batch_pos)
                     styled_negative_prompt = self._canonicalize_prompt_for_daam(effective_negative_prompt)
                     negative_prompt_analyzer = self._get_negative_prompt_analyzer_for_batch(batch_pos, styled_negative_prompt)
+                    negative_analysis_prompt = (
+                        getattr(negative_prompt_analyzer, "analysis_text", styled_negative_prompt)
+                        if negative_prompt_analyzer is not None
+                        else styled_negative_prompt
+                    )
                     influence_mode = self._normalize_influence_mode(
                         getattr(self, "influence_mode", self.INFLUENCE_POSITIVE)
                     )
@@ -187,7 +230,7 @@ class RenderPipelineMixin:
                                 if negative_prompt_analyzer is not None:
                                     negative_global_heat_map = tracer.compute_global_heat_map(
                                         negative_prompt_analyzer,
-                                        styled_negative_prompt,
+                                        negative_analysis_prompt,
                                         batch_pos,
                                         guidance_mode="uncond",
                                         **focus_kwargs,
@@ -198,21 +241,27 @@ class RenderPipelineMixin:
                                 self.INFLUENCE_DELTA_ABS,
                             ):
                                 positive_global_heat_map = tracer.compute_global_heat_map(
-                                    prompt_analyzer, styled_prompt, batch_pos, guidance_mode="cond", **focus_kwargs
+                                    prompt_analyzer, analysis_prompt, batch_pos, guidance_mode="cond", **focus_kwargs
                                 )
                                 if negative_prompt_analyzer is not None:
                                     negative_global_heat_map = tracer.compute_global_heat_map(
                                         negative_prompt_analyzer,
-                                        styled_negative_prompt,
+                                        negative_analysis_prompt,
                                         batch_pos,
                                         guidance_mode="uncond",
                                         **focus_kwargs,
                                     )
                             else:
                                 positive_global_heat_map = tracer.compute_global_heat_map(
-                                    prompt_analyzer, styled_prompt, batch_pos, guidance_mode="cond", **focus_kwargs
+                                    prompt_analyzer, analysis_prompt, batch_pos, guidance_mode="cond", **focus_kwargs
                                 )
-                        except Exception:
+                        except Exception as exc:
+                            print(
+                                f"[DAAM] Failed to aggregate heatmaps for layer "
+                                f"'{self.attn_captions[i] if i < len(self.attn_captions) else 'ALL'}' "
+                                f"(focus={focus_label}, mode={influence_mode}): "
+                                f"{type(exc).__name__}: {exc}"
+                            )
                             continue
 
                         if (

@@ -34,12 +34,12 @@ except Exception:
 try:
     from modules.sd_hijack_open_clip import FrozenOpenCLIPEmbedderWithCustomWords
 except Exception:
-    FrozenOpenCLIPEmbedderWithCustomWords = object
+    FrozenOpenCLIPEmbedderWithCustomWords = ()
 
 try:
     from sgm.modules import GeneralConditioner
-except ModuleNotFoundError:
-    GeneralConditioner = object
+except ImportError:
+    GeneralConditioner = ()
 
 __all__ = ['expand_image', 'set_seed', 'escape_prompt', 'calc_context_size', 'compute_token_merge_indices', 'compute_token_merge_indices_with_tokenizer', 'image_overlay_heat_map', 'plot_overlay_heat_map', 'plot_mask_heat_map', 'PromptAnalyzer']
 
@@ -386,6 +386,8 @@ class PromptAnalyzer:
         return self.text_adapter.encode(text)
 
     def calc_word_indecies(self, word : str, limit : int = -1, start_pos = 0):
+        if hasattr(self.clip, "find_moss_tokens"):
+            return self.clip.find_moss_tokens(self.tokens, word, start_pos, limit)
         word = word.lower()
         merge_idxs = []
 

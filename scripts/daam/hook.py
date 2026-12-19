@@ -9,8 +9,11 @@ import torch.nn as nn
 try:
     from ldm.modules.diffusionmodules.openaimodel import UNetModel
     from ldm.modules.attention import CrossAttention
-except ModuleNotFoundError:
-    from backend.nn.unet import CrossAttention
+except ImportError:
+    try:
+        from comfy.ldm.modules.attention import CrossAttention
+    except ImportError:
+        from backend.nn.unet import CrossAttention
     UNetModel = Any
 
 
@@ -63,7 +66,11 @@ class ObjectHooker(Generic[ModuleType]):
 
         for k, v in self.old_state.items():
             if k.startswith('old_fn_'):
-                setattr(self.module, k[7:], v)
+                name = k[7:]
+                if self.old_state.get(f'owned_{name}', True):
+                    setattr(self.module, name, v)
+                elif name in vars(self.module):
+                    delattr(self.module, name)
 
         self.hooked = False
         self._unhook_impl()
@@ -71,6 +78,9 @@ class ObjectHooker(Generic[ModuleType]):
         return self
 
     def monkey_patch(self, fn_name, fn):
+        # Restore inherited methods by removing the instance override. Layer
+        # tracers may nest, in which case the previous override must survive.
+        self.old_state[f'owned_{fn_name}'] = fn_name in vars(self.module)
         self.old_state[f'old_fn_{fn_name}'] = getattr(self.module, fn_name)
         setattr(self.module, fn_name, functools.partial(fn, self.module))
 
@@ -90,8 +100,9 @@ class AggregateHooker(ObjectHooker[ModuleListType]):
             h.hook()
 
     def _unhook_impl(self):
-        for h in self.module:
-            h.unhook()
+        for h in reversed(self.module):
+            if h.hooked:
+                h.unhook()
 
 
 class UNetCrossAttentionLocator(ModuleLocator[CrossAttention]):
@@ -150,7 +161,14 @@ class AnimaCrossAttentionLocator(ModuleLocator[nn.Module]):
         return [block.cross_attn for block in blocks]
 
 
+def is_moss_model(model):
+    return type(model).__name__ == "MOSSImage" and hasattr(model, "layers") and hasattr(model, "video_embedder")
+
+
 def get_trace_layer_labels(model: nn.Module) -> list[str]:
+    if is_moss_model(model):
+        return [f"BLK{i:02d}" for i in range(len(model.layers))]
+
     if is_anima_diffusion_model(model):
         return [f"BLK{i:02d}" for i in range(len(model.blocks))]
 

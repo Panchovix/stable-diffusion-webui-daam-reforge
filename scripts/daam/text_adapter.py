@@ -3,6 +3,54 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 
+class ReforgeAnimaEngine:
+    """The adapter consumes T5 positions, while Qwen supplies the source embeddings."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.qwen_tokenizer = tokenizer.qwen3_06b.tokenizer
+        self.t5_tokenizer = tokenizer.t5xxl.tokenizer
+
+    def tokenize_line(self, line):
+        from types import SimpleNamespace
+
+        # Use the same weighted token stream as AnimaTEModel.encode_token_weights.
+        pairs = self.tokenizer.tokenize_with_weights(line)["t5xxl"][0]
+        chunk = SimpleNamespace(t5_tokens=[p[0] for p in pairs], t5_multipliers=[p[1] for p in pairs])
+        return [chunk], len(pairs)
+
+
+class ReforgeMossEngine:
+    """Use the complete Qwen chat sequence for indices, plain BPE for search terms."""
+
+    def __init__(self, tokenizer):
+        self.wrapper = tokenizer
+        self.tokenizer = getattr(tokenizer, tokenizer.clip).tokenizer
+
+    def tokenize_line(self, line):
+        from types import SimpleNamespace
+
+        pairs = self.wrapper.tokenize_with_weights(line)[self.wrapper.clip][0]
+        return [SimpleNamespace(tokens=[p[0] for p in pairs], multipliers=[p[1] for p in pairs])], len(pairs)
+
+    def tokenize(self, texts):
+        return self.tokenizer(texts, add_special_tokens=False)
+
+    def find_moss_tokens(self, tokens, word, start, limit):
+        # Qwen encodes "cat" and " cat" differently. Preserve case as well.
+        queries = self.tokenize([word, " " + word])["input_ids"]
+        indices, count = [], 0
+        for i in range(start, len(tokens)):
+            for query in queries:
+                if query and tokens[i:i + len(query)] == query:
+                    indices.extend(range(i, i + len(query)))
+                    count += 1
+                    if 0 < limit <= count:
+                        return indices, i + len(query)
+                    break
+        return indices, len(tokens)
+
+
 class TextEngineAdapter:
     """Normalize WebUI/Forge text-engine token APIs for DAAM."""
 
@@ -103,6 +151,13 @@ class TextEngineAdapter:
 
 def resolve_text_engine(sd_model: Any) -> Any | None:
     """Return the active text-processing engine for legacy and Forge models."""
+
+    clip = getattr(getattr(sd_model, "forge_objects", None), "clip", None)
+    tokenizer = getattr(clip, "tokenizer", None)
+    if type(tokenizer).__name__ == "MOSSImageTokenizer":
+        return ReforgeMossEngine(tokenizer)
+    if hasattr(tokenizer, "qwen3_06b") and hasattr(tokenizer, "t5xxl"):
+        return ReforgeAnimaEngine(tokenizer)
 
     preferred_attrs: Iterable[str] = (
         "text_processing_engine",

@@ -233,11 +233,16 @@ class Script(
 
         # ADetailer can trigger nested script.process() calls during a running txt2img pass.
         # Do not reset DAAM state in that case, otherwise accumulated batch heatmaps are lost.
-        if enable_daam and attentions and getattr(self, "run_active", False) and self.tracers is not None:
+        if getattr(p, "_ad_inner", False) or getattr(p, "_ad_restore_call", False):
             return
 
-        self.enabled = False # in case the assert fails
-        assert opts.samples_save, "Cannot run Daam script. Enable 'Always save all generated images' setting."
+        global before_image_saved_handler
+        self._safe_unhook_tracers()
+        self.tracers = None
+        before_image_saved_handler = None
+        if enable_daam and attentions and not opts.samples_save:
+            print("DAAM requires Always save all generated images. Skipping this request.")
+            enable_daam = False
 
         self.images = []
         self.hide_images = hide_images
@@ -264,10 +269,6 @@ class Script(
         self.run_active = self.enabled
 
         if not self.enabled:
-            self._safe_unhook_tracers()
-            self.tracers = None
-            global before_image_saved_handler
-            before_image_saved_handler = None
             return
 
         Script._warn_if_output_dirs_overlap(p)
@@ -300,7 +301,7 @@ class Script(
         self.enable_diagnostics = enable_diagnostics
         self.influence_mode = influence_mode
 
-        if not enable_daam:
+        if not enable_daam or getattr(p, "_ad_inner", False) or getattr(p, "_ad_restore_call", False):
             return
                  
         if not self.enabled:
@@ -368,6 +369,13 @@ class Script(
         )
 
         diffusion_model = _resolve_diffusion_model(p.sd_model)
+        if type(diffusion_model).__name__ == "MOSSImage":
+            # Extra vision or artist tokens change the text offsets at encode time.
+            recipes = getattr(p, "recipes", None) or {}
+            if (getattr(p, "reference_images", None) or getattr(diffusion_model, "_mosstard_table", None) is not None
+                    or (isinstance(recipes, dict) and recipes.get("mosstard"))):
+                print("DAAM skips MOSS conditioning with reference images or artist tokens.")
+                return
                 
         first_analyzer = self.prompt_analyzer
         print(
@@ -415,8 +423,13 @@ class Script(
                 ]
                 self.attn_captions = [""]
         
-            for tracer in self.tracers:
-                tracer.hook()
+            try:
+                for tracer in self.tracers:
+                    tracer.hook()
+            except Exception:
+                self._safe_unhook_tracers()
+                before_image_saved_handler = None
+                raise
 
     def postprocess(self, p, processed,
             attention_texts : str, 
@@ -435,7 +448,7 @@ class Script(
         _, self.enable_time_focus, self.time_focus, self.enable_diagnostics, self.influence_mode, _ = self._parse_optional_daam_flags(
             enable_daam, extra_args, **kwargs
         )
-        if not self.enabled:
+        if not self.enabled or getattr(p, "_ad_inner", False):
             return
 
         # ADetailer calls `scripts.postprocess(copy(p), Processed(..., images=[]))`

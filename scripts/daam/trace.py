@@ -10,8 +10,11 @@ try:
     from ldm.models.diffusion.ddpm import LatentDiffusion
     from ldm.modules.diffusionmodules.openaimodel import UNetModel
     from ldm.modules.attention import CrossAttention, default, exists
-except ModuleNotFoundError:
-    from backend.nn.unet import CrossAttention, default, exists
+except ImportError:
+    try:
+        from comfy.ldm.modules.attention import CrossAttention, default, exists
+    except ImportError:
+        from backend.nn.unet import CrossAttention, default, exists
     LatentDiffusion = Any
     UNetModel = Any
 
@@ -30,6 +33,7 @@ from .hook import (
     AnimaCrossAttentionLocator,
     get_trace_layer_labels,
     is_anima_diffusion_model,
+    is_moss_model,
 )
 from .utils import PromptAnalyzer
 
@@ -85,6 +89,10 @@ class UNetForwardHooker(ObjectHooker[UNetModel]):
         else:
             hk_self.runtime_state["cond_or_uncond"] = None
 
+        if is_moss_model(self):
+            x = args[0] if args else kwargs["x"]
+            context = args[2] if len(args) > 2 else kwargs["context"]
+            hk_self.runtime_state["joint"] = (x.shape[-2] * x.shape[-1], context.shape[1])
         super_return = hk_self.monkey_super('forward', *args, **kwargs)
         hk_self.all_heat_maps_cond.append(deepcopy(hk_self.heat_maps_cond))
         hk_self.all_heat_maps_uncond.append(deepcopy(hk_self.heat_maps_uncond))
@@ -189,8 +197,16 @@ class DiffusionHeatMapHooker(AggregateHooker):
         runtime_state = {"cond_or_uncond": None}
         self.token_indices = sorted(set(token_indices)) if token_indices is not None else None
 
-        if is_anima_diffusion_model(diffusion_model):
+        if is_moss_model(diffusion_model):
             modules: list[Any] = [
+                MossAttentionHooker(
+                    block, heigth, width, heat_maps_cond, heat_maps_uncond, context_size=context_size,
+                    weighted=weighted, head_idx=head_idx, runtime_state=runtime_state, token_indices=self.token_indices,
+                )
+                for i, block in enumerate(diffusion_model.layers) if layer_idx is None or i == layer_idx
+            ]
+        elif is_anima_diffusion_model(diffusion_model):
+            modules = [
                 AnimaCrossAttentionHooker(
                     x,
                     heigth,
@@ -693,6 +709,10 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
         k: torch.Tensor,
         v: torch.Tensor,
         transformer_options: Optional[Dict[str, Any]],
+        *,
+        text_start=0,
+        text_length=None,
+        mask=None,
     ) -> None:
         # Anima uses one or more sequence axes (video conditioning keeps a
         # separate time axis). Forge's attention op flattens every axis between
@@ -715,10 +735,9 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
         if head_count <= 0 or query_count <= 0 or k.shape[1] <= 0:
             return
 
-        if self.token_indices is None:
-            selected_indices = list(range(k.shape[1]))
-        else:
-            selected_indices = [index for index in self.token_indices if 0 <= index < k.shape[1]]
+        text_length = k.shape[1] if text_length is None else text_length
+        indices = range(text_length) if self.token_indices is None else self.token_indices
+        selected_indices = [text_start + i for i in indices if 0 <= i < text_length]
         if len(selected_indices) == 0:
             return
 
@@ -742,19 +761,27 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
 
             # The softmax denominator still uses the complete context. Only the
             # requested token columns survive beyond each query chunk.
-            for start in range(0, query_count, self.QUERY_CHUNK_SIZE):
-                end = min(query_count, start + self.QUERY_CHUNK_SIZE)
+            # Joint attention can have thousands of image keys. Bound temporary logits.
+            chunk = min(self.QUERY_CHUNK_SIZE, max(1, 4194304 // (head_count * k.shape[1])))
+            for start in range(0, query_count, chunk):
+                end = min(query_count, start + chunk)
                 logits = torch.einsum(
                     "hqd,hkd->hqk",
                     q_heads[:, start:end].float(),
                     k_heads_float,
                 ) * scale
+                if mask is not None:
+                    logits += mask[batch_index % mask.shape[0]]
                 probabilities = logits.softmax(dim=-1)[..., selected_indices]
                 selected_chunks.append(probabilities.to(q.dtype))
 
             selected_attention = torch.cat(selected_chunks, dim=1)
             selected_values = v_heads[:, selected_indices, :]
             maps = self._up_sample_attn(selected_attention, selected_values, factor)
+            # The positive and negative sequences may have different lengths.
+            # Their shared sorted index list must keep the same column numbers.
+            if self.token_indices is not None and maps.shape[0] < len(self.token_indices):
+                maps = F.pad(maps, (0, 0, 0, 0, 0, 0, 0, len(self.token_indices) - maps.shape[0]))
             if guidance_mode == "uncond":
                 self.heat_maps_uncond[target_batch_index][factor].append(maps)
             else:
@@ -771,7 +798,12 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
         # Capture before Forge starts its async attention/output-projection
         # path. Reading Q/K/V afterwards can overlap weight-offload streams and
         # perturb the returned tensor even though the Python code is read-only.
-        hk_self._capture_attention(q, k, v, transformer_options)
+        # reForge passes single-owner containers to its attention kernels.
+        # Peek only during capture and leave ownership with the original call.
+        hk_self._capture_attention(
+            *(t.peek() if hasattr(t, "peek") else t for t in (q, k, v)),
+            transformer_options,
+        )
         return hk_self.monkey_super(
             'compute_attention',
             q,
@@ -782,6 +814,42 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
 
     def _hook_impl(self):
         self.monkey_patch('compute_attention', self._compute_attention)
+
+
+class MossAttentionHooker(AnimaCrossAttentionHooker):
+    """Observe the joint image/text attention of one reForge MOSS block."""
+
+    def _hook_impl(self):
+        self.monkey_patch("forward", self._block)
+
+    def _block(hook, block, x, mod, pe, transformer_options, *args, **kwargs):
+        from types import SimpleNamespace
+        from comfy.ldm.moss_image.model import optimized_attention
+
+        # Reference prefill has no image-to-text attention.
+        if kwargs.get("kv_out") is not None or "joint" not in hook.runtime_state:
+            return hook.monkey_super("forward", x, mod, pe, transformer_options, *args, **kwargs)
+        pixels, length = hook.runtime_state["joint"]
+
+        def observe(q, k, v, heads, **options):
+            # Keys are image, text, then optional references. Keep the entire
+            # denominator but store only the requested text columns.
+            if q.peek().shape[1] >= pixels + length:
+                hook._capture_attention(
+                    q.peek()[:, :pixels].unflatten(-1, (heads, -1)),
+                    k.peek().unflatten(-1, (heads, -1)),
+                    v.peek().unflatten(-1, (heads, -1)),
+                    transformer_options, text_start=pixels, text_length=length, mask=options.get("mask"),
+                )
+            # Re-enter the normal dispatch with the original options, including
+            # any pre-existing override or preferred low-precision backend.
+            options.pop("_inside_attn_wrapper", None)
+            options["transformer_options"] = transformer_options
+            return optimized_attention(q, k, v, heads, preferred_attention=block.comfy_attention, **options)
+
+        # No self-referential closure retaining per-block options past the forward.
+        local = dict(transformer_options, optimized_attention_override=SimpleNamespace(container_function=observe))
+        return hook.monkey_super("forward", x, mod, pe, local, *args, **kwargs)
 
 
 trace: Type[DiffusionHeatMapHooker] = DiffusionHeatMapHooker

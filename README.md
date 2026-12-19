@@ -2,6 +2,16 @@
 
 This extension is a WebUI script port of [DAAM](https://github.com/castorini/daam) with compatibility fixes for recent WebUI and Forge backends.
 
+## Native reForge support
+
+Open **Attention Heatmap**, check **Enable DAAM**, and enter one or more phrases. Enable sample saving so the WebUI calls the image save hook. The heatmaps themselves can be kept in the gallery without saving additional files.
+
+* Anima uses T5 token positions after the language adapter. The tracer reads the Q/K/V tensors without consuming the containers passed to attention.
+* MOSS-Image uses Qwen chat tokens and joint attention. The tracer selects image queries and text columns after normalizing over all keys. Standard text conditioning supports separate and fused QKV. Reference images and MOSS-TARD artist tokens can change the text positions and are skipped.
+* Use full-frame denoising to interpret the maps. Tiles from MultiDiffusion are not reassembled into a global attention map.
+
+The CPU check uses the real tokenizers and reduced models with synthetic weights. Set `REFORGE_ROOT` to the reForge checkout and run `python -I -B tests/test_reforge_cpu.py` in the WebUI environment.
+
 ## Features
 
 - Attention heatmaps for comma-separated target phrases.

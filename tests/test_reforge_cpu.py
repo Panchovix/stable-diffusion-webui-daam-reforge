@@ -38,9 +38,22 @@ def check(model, tokenizer, key, x, context_tokens):
     assert analyzer.tokens == [t[0] for t in tokenizer.tokenize_with_weights(prompt)[key][0]]
     idx, _ = analyzer.calc_word_indecies("cat")
     assert idx == ([3] if key == 't5xxl' else [5]), idx
+    assert not analyzer.calc_word_indecies("user")[0]
+    assert not analyzer.calc_word_indecies("assistant")[0]
+    mixed = analyzer.create("A Red Cat sitting on a mat")
+    assert mixed.calc_word_indecies("Cat")[0] == mixed.calc_word_indecies("cat")[0] != []
+    assert mixed.calc_word_indecies("RED CAT")[0]
+    if key == "qwen35_9b":
+        roles = analyzer.create("user greets an assistant")
+        assert roles.calc_word_indecies("user")[0] == [3]
+        assert len(roles.calc_word_indecies("assistant")[0]) == 1
+        custom = analyzer.create("<|im_start|>user\na cat<|im_end|>\n<|im_start|>assistant\na dog<|im_end|>")
+        assert not custom.calc_word_indecies("dog")[0]
     context = torch.randn(2, context_tokens or len(analyzer.tokens), 64)
+    opt = {"cond_or_uncond": [0, 1]}
+
     def forward():
-        return model(x, torch.tensor([0.5, 0.5]), context, transformer_options={"cond_or_uncond": [0, 1]})
+        return model(x, torch.tensor([0.5, 0.5]), context, transformer_options=opt.copy())
 
     expected = forward()
     assert 'forward' not in vars(model)
@@ -57,6 +70,26 @@ def check(model, tokenizer, key, x, context_tokens):
         assert 'forward' not in vars(layer)
     for layer in getattr(model, 'blocks', []):
         assert 'compute_attention' not in vars(layer.cross_attn)
+    if key == "qwen35_9b":
+        from comfy.ldm.moss_image import model as moss_impl
+        with patch.object(moss_impl, "AttentionTensorContainer", lambda tensor: tensor):
+            plain = forward()
+            with trace(sd, 224, 288, analyzer.context_size, token_indices=idx) as tr:
+                assert torch.equal(plain, forward())
+                assert tr.compute_global_heat_map(analyzer, prompt, batch_index=0) is not None
+            print("PASS plain tensors")
+        for wrap in ((True, True), (False, True)):
+            opt["seamless_tiling"] = wrap
+            expected = forward()
+            with trace(sd, 224, 288, analyzer.context_size, token_indices=idx) as tr:
+                torch.testing.assert_close(expected, forward(), rtol=0, atol=0)
+                for mode in ("cond", "uncond"):
+                    hm = tr.compute_global_heat_map(analyzer, prompt, batch_index=0, guidance_mode=mode)
+                    assert hm is not None
+                    heat = hm.compute_word_heat_map("cat")
+                    assert torch.isfinite(heat).all() and heat.std() > 0
+            assert "forward" not in vars(model)
+            print("PASS seamless", wrap)
     print("PASS", type(model).__name__, key, idx)
 
 

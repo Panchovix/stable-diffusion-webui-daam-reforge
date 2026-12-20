@@ -1,15 +1,48 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable
 
 
-class ReforgeAnimaEngine:
+class _NativeText:
+    """Search the actual capitalization of the prompt in the native token stream."""
+
+    def _ranges(self, tokens):
+        yield 0, len(tokens)
+
+    def find_prompt_tokens(self, tokens, text, word, start, limit):
+        if not word:
+            return [], start
+        # Both T5 and Qwen have case-sensitive vocabularies. Lowercasing token
+        # IDs would also shift positions when the number of subwords changes.
+        words = list(dict.fromkeys(m[0] for m in re.finditer(re.escape(word), text, re.IGNORECASE)))
+        if not words:
+            return [], start
+        variants = list(dict.fromkeys(v for w in words for v in (w, " " + w)))
+        queries = self._encode(variants)
+        indices, count = [], 0
+        for left, right in self._ranges(tokens):
+            for i in range(max(left, start), right):
+                for query in queries:
+                    if query and i + len(query) <= right and tokens[i:i + len(query)] == query:
+                        indices.extend(range(i, i + len(query)))
+                        count += 1
+                        if 0 < limit <= count:
+                            return indices, i + len(query)
+                        break
+        return indices, len(tokens)
+
+
+class ReforgeAnimaEngine(_NativeText):
     """The adapter consumes T5 positions, while Qwen supplies the source embeddings."""
 
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
         self.qwen_tokenizer = tokenizer.qwen3_06b.tokenizer
         self.t5_tokenizer = tokenizer.t5xxl.tokenizer
+
+    def _encode(self, words):
+        return self.t5_tokenizer(words, truncation=False, add_special_tokens=False)["input_ids"]
 
     def tokenize_line(self, line):
         from types import SimpleNamespace
@@ -20,7 +53,7 @@ class ReforgeAnimaEngine:
         return [chunk], len(pairs)
 
 
-class ReforgeMossEngine:
+class ReforgeMossEngine(_NativeText):
     """Use the complete Qwen chat sequence for indices, plain BPE for search terms."""
 
     def __init__(self, tokenizer):
@@ -36,19 +69,24 @@ class ReforgeMossEngine:
     def tokenize(self, texts):
         return self.tokenizer(texts, add_special_tokens=False)
 
-    def find_moss_tokens(self, tokens, word, start, limit):
-        # Qwen encodes "cat" and " cat" differently. Preserve case as well.
-        queries = self.tokenize([word, " " + word])["input_ids"]
-        indices, count = [], 0
-        for i in range(start, len(tokens)):
-            for query in queries:
-                if query and tokens[i:i + len(query)] == query:
-                    indices.extend(range(i, i + len(query)))
-                    count += 1
-                    if 0 < limit <= count:
-                        return indices, i + len(query)
-                    break
-        return indices, len(tokens)
+    def _encode(self, words):
+        return self.tokenize(words)["input_ids"]
+
+    def _ranges(self, tokens):
+        # Include user content only, retaining absolute offsets into the full
+        # context. A literal "user" or "assistant" in a caption remains valid.
+        header, end = self._encode(["<|im_start|>user\n", "<|im_end|>"])
+        i = 0
+        while i < len(tokens):
+            if tokens[i:i + len(header)] != header:
+                i += 1
+                continue
+            i += len(header)
+            left = i
+            while i < len(tokens) and tokens[i:i + len(end)] != end:
+                i += 1
+            yield left, i
+            i += len(end)
 
 
 class TextEngineAdapter:

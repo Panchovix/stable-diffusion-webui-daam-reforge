@@ -702,6 +702,42 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
 
     QUERY_CHUNK_SIZE = 256
 
+    def _columns(self, q, k, indices, bias):
+        # Normalize over all keys, retaining only the requested text columns.
+        # Cap temporary logits for MOSS, where the keys include the full image.
+        heads, keys, dim = k.shape
+        chunk = min(self.QUERY_CHUNK_SIZE, max(1, 4194304 // (heads * keys)))
+        key = k.float().transpose(-1, -2)
+        parts = []
+        for start in range(0, q.shape[1], chunk):
+            logits = (q[:, start:start + chunk].float() @ key) * (dim ** -0.5)
+            if bias is not None:
+                logits += bias if bias.shape[-2] == 1 else bias[..., start:start + chunk, :]
+            parts.append(logits.softmax(dim=-1)[..., indices].to(q.dtype))
+        return torch.cat(parts, dim=1)
+
+    def _wrapped_columns(self, q, k, indices, bias, options):
+        from comfy.ldm.modules.torus import torus_attention, torus_match
+
+        layout = torus_match(options["torus"], q.shape[1], k.shape[1])
+        if layout is None:
+            return self._columns(q, k, indices, bias)
+        # Replay the core's own block rotations and inverse roll. The callback
+        # packs probability columns into the block output instead of features.
+        heads, pixels, dim = q.shape
+        parts = []
+        for offset in range(0, len(indices), dim):
+            subset = indices[offset:offset + dim]
+
+            def collect(qb, kb, _v, _heads, mask=None, **kw):
+                columns = self._columns(qb[0], kb[0], subset, mask)
+                return F.pad(columns.transpose(0, 1), (0, dim - len(subset))).reshape(1, -1, heads * dim)
+
+            packed = torus_attention(q[None], k[None], None, layout, collect,
+                                     options.get("block_index", 0), mask=bias)
+            parts.append(packed.reshape(pixels, heads, dim).transpose(0, 1)[..., :len(subset)])
+        return torch.cat(parts, dim=-1)
+
     @torch.no_grad()
     def _capture_attention(
         self,
@@ -746,8 +782,6 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
             self.img_height / 64,
         )
         factor = max(1, int(math.sqrt(max(1, factor_base // max(query_count, 1)))))
-        scale = head_dim**-0.5
-
         for batch_index in range(batch_size):
             guidance_mode, target_batch_index = self._resolve_guidance_batch_index(batch_index)
             if guidance_mode not in ("cond", "uncond") or target_batch_index is None:
@@ -756,26 +790,12 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
             q_heads = q[batch_index].permute(1, 0, 2)
             k_heads = k[batch_index].permute(1, 0, 2)
             v_heads = v[batch_index].permute(1, 0, 2)
-            k_heads_float = k_heads.float()
-            selected_chunks: list[torch.Tensor] = []
-
-            # The softmax denominator still uses the complete context. Only the
-            # requested token columns survive beyond each query chunk.
-            # Joint attention can have thousands of image keys. Bound temporary logits.
-            chunk = min(self.QUERY_CHUNK_SIZE, max(1, 4194304 // (head_count * k.shape[1])))
-            for start in range(0, query_count, chunk):
-                end = min(query_count, start + chunk)
-                logits = torch.einsum(
-                    "hqd,hkd->hqk",
-                    q_heads[:, start:end].float(),
-                    k_heads_float,
-                ) * scale
-                if mask is not None:
-                    logits += mask[batch_index % mask.shape[0]]
-                probabilities = logits.softmax(dim=-1)[..., selected_indices]
-                selected_chunks.append(probabilities.to(q.dtype))
-
-            selected_attention = torch.cat(selected_chunks, dim=1)
+            bias = None if mask is None else mask[batch_index % mask.shape[0]]
+            layouts = (transformer_options or {}).get("torus") if text_start else None
+            if layouts:
+                selected_attention = self._wrapped_columns(q_heads, k_heads, selected_indices, bias, transformer_options)
+            else:
+                selected_attention = self._columns(q_heads, k_heads, selected_indices, bias)
             selected_values = v_heads[:, selected_indices, :]
             maps = self._up_sample_attn(selected_attention, selected_values, factor)
             # The positive and negative sequences may have different lengths.
@@ -816,6 +836,16 @@ class AnimaCrossAttentionHooker(UNetCrossAttentionHooker):
         self.monkey_patch('compute_attention', self._compute_attention)
 
 
+class _MossObserver:
+    """Support both calling conventions of Comfy attention overrides."""
+
+    def __init__(self, observe):
+        self.container_function = observe
+
+    def __call__(self, original, *args, **kwargs):
+        return self.container_function(*args, **kwargs)
+
+
 class MossAttentionHooker(AnimaCrossAttentionHooker):
     """Observe the joint image/text attention of one reForge MOSS block."""
 
@@ -823,7 +853,6 @@ class MossAttentionHooker(AnimaCrossAttentionHooker):
         self.monkey_patch("forward", self._block)
 
     def _block(hook, block, x, mod, pe, transformer_options, *args, **kwargs):
-        from types import SimpleNamespace
         from comfy.ldm.moss_image.model import optimized_attention
 
         # Reference prefill has no image-to-text attention.
@@ -834,12 +863,17 @@ class MossAttentionHooker(AnimaCrossAttentionHooker):
         def observe(q, k, v, heads, **options):
             # Keys are image, text, then optional references. Keep the entire
             # denominator but store only the requested text columns.
-            if q.peek().shape[1] >= pixels + length:
+            def view(tensor):
+                t = tensor.peek() if hasattr(tensor, "peek") else tensor
+                return t.transpose(1, 2) if options.get("skip_reshape") else t.unflatten(-1, (heads, -1))
+
+            if view(q).shape[1] >= pixels + length:
+                mask = options.get("mask")
+                if mask is not None and mask.shape[-2] != 1:
+                    mask = mask[..., :pixels, :]
                 hook._capture_attention(
-                    q.peek()[:, :pixels].unflatten(-1, (heads, -1)),
-                    k.peek().unflatten(-1, (heads, -1)),
-                    v.peek().unflatten(-1, (heads, -1)),
-                    transformer_options, text_start=pixels, text_length=length, mask=options.get("mask"),
+                    view(q)[:, :pixels], view(k), view(v), transformer_options,
+                    text_start=pixels, text_length=length, mask=mask,
                 )
             # Re-enter the normal dispatch with the original options, including
             # any pre-existing override or preferred low-precision backend.
@@ -847,8 +881,10 @@ class MossAttentionHooker(AnimaCrossAttentionHooker):
             options["transformer_options"] = transformer_options
             return optimized_attention(q, k, v, heads, preferred_attention=block.comfy_attention, **options)
 
-        # No self-referential closure retaining per-block options past the forward.
-        local = dict(transformer_options, optimized_attention_override=SimpleNamespace(container_function=observe))
+        local = dict(transformer_options, optimized_attention_override=_MossObserver(observe))
+        # Intercept before torus splits image queries from the text-only gaps.
+        # The original dispatch above still receives the unmodified layout.
+        local.pop("torus", None)
         return hook.monkey_super("forward", x, mod, pe, local, *args, **kwargs)
 
 

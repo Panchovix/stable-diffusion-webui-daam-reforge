@@ -386,8 +386,8 @@ class PromptAnalyzer:
         return self.text_adapter.encode(text)
 
     def calc_word_indecies(self, word : str, limit : int = -1, start_pos = 0):
-        if hasattr(self.clip, "find_moss_tokens"):
-            return self.clip.find_moss_tokens(self.tokens, word, start_pos, limit)
+        if hasattr(self.clip, "find_prompt_tokens"):
+            return self.clip.find_prompt_tokens(self.tokens, self.analysis_text, word, start_pos, limit)
         word = word.lower()
         merge_idxs = []
 

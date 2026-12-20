@@ -41,7 +41,11 @@ The CPU check uses the real tokenizers and reduced models with synthetic weights
 
 ## Install
 
-Clone into your WebUI/Forge extension directory:
+1. Update reForge. If another DAAM extension is installed, disable it first.
+2. Open **Extensions** → **Install from URL** and paste `https://github.com/Panchovix/stable-diffusion-webui-daam-reforge`.
+3. Click **Install** and restart the WebUI.
+
+This fork builds on [FallenIncursio's DAAM](https://github.com/FallenIncursio/stable-diffusion-webui-daam).
 
 ## Usage
 
